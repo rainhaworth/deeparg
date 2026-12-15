@@ -4,11 +4,6 @@ from Bio import SeqIO
 import numpy as np
 import csv
 
-algn_f = '../test/X.align.xml'
-blosum62_f = 'blosum62.csv'
-query_idx = 229
-src_f = '../test/ORFs.fa'
-
 # lazy solution: map amino acid to arbitrary one of many possible codons
     # TODO: target minimum edit distance
 aa_to_codon = {
@@ -24,21 +19,21 @@ def reverse_compliment(s):
     rc_nt = {'A': 'T', 'T': 'A', 'C': 'G', 'G': 'C'}
     return ''.join(rc_nt[rev[i]] for i in range(len(rev)))
 
-def brute_force_match(tgt_grad, xml_f, blosum_f, fasta_f):
-    # read in blosum62 matrix
-    b62_raw = []
-    with open(blosum_f, 'r') as f:
-        for row in csv.reader(f):
-            b62_raw.append(row)
-    b62_raw[0][-1] = '-' # slight modification since we aren't using a regex
-    b62_letters = {e: i for i, e in enumerate(b62_raw[0])} # dict mapping letters to ints
-    b62_mat = np.array([[int(e) for e in row] for row in b62_raw[1:]])
-
+# get id + hits + lambda for single query from XML file
+def get_query_data(xml_f, query_id):
     # traverse XML tree
     # to my knowledge there is no O(1) way to access a specific child other than by index
     root = ET.parse(xml_f).getroot()
     queries = root[-1] # hits are grouped by query
-    query = queries[query_idx] # for now just look at a single query
+
+    # need to traverse the full tree to find specific id
+    query = None
+    for q in queries:
+        if q[2].text != query_id: continue
+        query = q
+        break
+    assert query is not None
+        
     query_id = query[2].text
     query_hits = query[-2] # get actual hit list
 
@@ -57,16 +52,29 @@ def brute_force_match(tgt_grad, xml_f, blosum_f, fasta_f):
             frame = int(hsp[8].text)
             if frame > 0: query_hsp_start = int(hsp[4].text) - 1 # adjust query-from to 0-indexed
             else: query_hsp_start = int(hsp[5].text) - 1 # RC: query-to is the start and we move backwards
-            query_seq = hsp[-3].text.upper()
-            hit_seq = hsp[-2].text.upper()
+            query_seq = hsp[-3].text.upper().replace('*','-') # stop codons should be rare but are treated like gaps
+            hit_seq = hsp[-2].text.upper().replace('*','-')
             hsp_data.append((frame, query_hsp_start, query_seq, hit_seq))
 
         hit_data.append((hit_id, hsp_data))
 
+    return hit_data, lam
 
-    # toy bitscore grad vector; TODO: remove this once done with testing
-    tgt_grad = [-10.0] * len(hit_data)
+def brute_force_match(tgt_grad, xml_f, blosum_f, fasta_f, query_id):
+    # read in blosum62 matrix
+    b62_raw = []
+    with open(blosum_f, 'r') as f:
+        for row in csv.reader(f):
+            b62_raw.append(row)
+    b62_raw[0][-1] = '-' # slight modification since we aren't using a regex
+    b62_letters = {e: i for i, e in enumerate(b62_raw[0])} # dict mapping letters to ints
+    b62_mat = np.array([[int(e) for e in row] for row in b62_raw[1:]])
 
+    # find query, retrieve relevant data
+    hit_data, lam = get_query_data(xml_f, query_id)
+
+    # if no tgt_grad, just try to reduce all bitscores as much as possible
+    if tgt_grad is None: tgt_grad = [-6.0] * len(hit_data)
 
     # map each query position to corresponding letters in query and each hit seq
     # assumption 1: each hit may contain multiple HSPs, but the HSPs within a single hit may not overlap
@@ -101,7 +109,7 @@ def brute_force_match(tgt_grad, xml_f, blosum_f, fasta_f):
         change_vecs[pos_i] = score_changes[:-4]
 
     # convert changes from alignment score to bit score
-    change_vecs = change_vecs * lam / np.math.log(2)
+    change_vecs = change_vecs * lam / np.log(2)
 
     # get distances to target bitscore grad vector -> find min
         # TODO: normalize if necessary
@@ -110,7 +118,7 @@ def brute_force_match(tgt_grad, xml_f, blosum_f, fasta_f):
 
     # get best change
     best_change = np.unravel_index(np.argmin(change_vec_dists), change_vec_dists.shape)
-    best_pos = pos_letters.keys()[best_change[0]]
+    best_pos = list(pos_letters.keys())[best_change[0]]
     best_letter = b62_raw[0][best_change[1]]
 
     # get original sequence and update
@@ -134,4 +142,10 @@ def brute_force_match(tgt_grad, xml_f, blosum_f, fasta_f):
 
     return new_seq, best_pos, best_letter, pos_letters[best_pos][0], change_vecs[best_change]
 
-print(brute_force_match(None, algn_f, blosum62_f, src_f))
+if __name__ == '__main__':
+    algn_f = '../test/X.align.xml'
+    blosum62_f = 'blosum62.csv'
+    query_idx = 229
+    src_f = '../test/ORFs.fa'
+    
+    print(brute_force_match(None, algn_f, blosum62_f, src_f, query_idx))
